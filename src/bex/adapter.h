@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -5,8 +6,9 @@
 #include <functional>
 #include <string>
 #include <string_view>
-#include <vector>
 #include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 #include "../common/adapter.h"
 
@@ -40,7 +42,7 @@ public:
   static constexpr bool needs_extend     = false;
   static constexpr bool needs_frame_rule = true;
 
-  static constexpr bool complement_edges = false;
+  static constexpr bool complement_edges = true;
 
   using dd_t         = bex_nid_t;
   using build_node_t = bex_nid_t;
@@ -54,6 +56,14 @@ private:
   bex_mode _mode;
   mutable std::unordered_map<uint64_t, bex_nid_t> _ast_to_bdd_cache;
 
+  std::vector<bex_vid_t> _relnext_vars;
+  std::vector<bex_vid_t> _relnext_from;
+  std::vector<bex_nid_t> _relnext_to;
+
+  std::vector<bex_vid_t> _relprev_vars;
+  std::vector<bex_vid_t> _relprev_from;
+  std::vector<bex_nid_t> _relprev_to;
+
   // Init and Deinit
 public:
   bex_bdd_adapter(int varcount)
@@ -61,6 +71,7 @@ public:
     , _ast(bex_ast_new())
     , _bdd(bex_bdd_new())
     , _swap(bex_swap_new())
+    , _latest_build(bex_bot())
     , _mode(get_bex_mode())
   {
     // Direct single-threaded ITE recursion is much faster than swarm
@@ -116,7 +127,7 @@ public:
   cube(IT rbegin, IT rend)
   {
     bex_nid_t res = top();
-    while (rbegin != rend) { res = bex_ast_and(_ast, res, ithvar(*(rbegin++))); }
+    while (rbegin != rend) { res = apply_and(res, ithvar(*(rbegin++))); }
     return res;
   }
 
@@ -125,7 +136,7 @@ public:
   {
     bex_nid_t res = top();
     for (int i = _varcount - 1; 0 <= i; --i) {
-      if (pred(i)) { res = bex_ast_and(_ast, res, ithvar(i)); }
+      if (pred(i)) { res = apply_and(res, ithvar(static_cast<uint32_t>(i))); }
     }
     return res;
   }
@@ -209,44 +220,40 @@ public:
   inline uint64_t
   satcount(const bex_nid_t& f)
   {
-    if (f.nid == bex_top().nid) return 1;
-    if (f.nid == bex_bot().nid) return 0;
-    return bex_bdd_solution_count(_bdd, _as_bdd(f));
+    return satcount(f, static_cast<size_t>(_varcount));
   }
 
   inline uint64_t
   satcount(const bex_nid_t& f, const size_t vc)
   {
-    if (f.nid == bex_top().nid) return (1ULL << vc);
-    if (f.nid == bex_bot().nid) return 0;
-    return bex_bdd_solution_count(_bdd, _as_bdd(f));
+    return bex_bdd_solution_count_for_vars(_bdd, _as_bdd(f), vc);
   }
 
   inline size_t
   allocated_nodes()
   {
-    // TODO: implement total allocated nodes count
-    // For now return 0 as requested
-    return 0;
+    return bex_bdd_len(_bdd);
   }
 
   void
-  print_dot(const bex_nid_t&, const std::string&)
+  print_dot(const bex_nid_t& f, const std::string& filename)
   {
-    std::cerr << "bex_bdd_adapter does not support dot export" << std::endl;
+    if (!bex_bdd_save_dot(_bdd, _as_bdd(f), filename.c_str())) {
+      std::cerr << "bex_bdd_adapter failed to write dot file: " << filename << std::endl;
+    }
   }
 
   void
-  save(const bex_nid_t& f, const std::string& path)
+  save(const bex_nid_t&, const std::string&)
   {
-    // TODO: implement this in the FFI layer
+    std::cerr << "bex_bdd_adapter does not yet support BDD export" << std::endl;
   }
 
   bex_nid_t
-  load(const std::string& path)
+  load(const std::string&)
   {
-    // TODO: implement this in the FFI layer
-    return bex_nid_t();
+    std::cerr << "bex_bdd_adapter does not yet support BDD import" << std::endl;
+    return bot();
   }
 
   // BDD Build Operations
@@ -284,6 +291,12 @@ public:
                                     : bex_ast_ite(_ast, i, t, e);
   }
 
+  inline bex_nid_t
+  ite(const bex_nid_t& i, const bex_nid_t& t, const bex_nid_t& e)
+  {
+    return apply_ite(i, t, e);
+  }
+
   // Conversion methods
   inline bex_nid_t
   ast_to_bdd_subsolver(const bex_nid_t& n)
@@ -297,99 +310,179 @@ public:
     return bex_swapsolve(_ast, _swap, n);
   }
 
-private:
+  // Quantification
   inline bex_nid_t
-  get_or_convert_to_bdd(const bex_nid_t& ast_nid) const
+  exists(const bex_nid_t& f, int label)
   {
-    // If it's a literal (constant or variable), return directly
-    if (bex_is_lit(ast_nid)) {
-      return ast_nid;
-    }
-
-    // Validate AST index before conversion
-    if (bex_is_ast(ast_nid)) {
-      size_t ast_len = bex_ast_len(_ast);
-      size_t node_idx = ast_nid.nid & 0xFFFFFFFF; // Extract lower 32 bits (IDX_MASK)
-      if (node_idx >= ast_len) {
-        // Invalid AST index - return bottom to avoid crash
-        return bex_bot();
-      }
-    }
-
-    auto it = _ast_to_bdd_cache.find(ast_nid.nid);
-    if (it != _ast_to_bdd_cache.end()) {
-      return it->second;
-    }
-
-    bex_nid_t bdd_nid = bex_subsolve(_ast, _bdd, ast_nid);
-
-    // Validate the result before caching and returning
-    if (bex_is_ast(bdd_nid)) {
-      // swapsolve should not return AST nodes
-      return bex_bot();
-    }
-
-    _ast_to_bdd_cache[ast_nid.nid] = bdd_nid;
-    return bdd_nid;
+    bex_vid_t v = { static_cast<uint32_t>(label) };
+    return bex_bdd_exists(_bdd, _as_bdd(f), &v, 1);
   }
 
-public:
-
-  template<typename F>
+  template <typename F>
   inline bex_nid_t
   exists(const bex_nid_t& f, F&& predicate)
   {
-    // TODO: implement existential quantification - complex operation
-    // For now return O (false) as requested
-    return bot();
+    std::vector<bex_vid_t> vars;
+    for (int i = 0; i < _varcount; ++i) {
+      if (predicate(i)) { vars.push_back(bex_vid_t{ static_cast<uint32_t>(i) }); }
+    }
+    return bex_bdd_exists(_bdd, _as_bdd(f), vars.data(), vars.size());
+  }
+
+  template <typename IT>
+  inline bex_nid_t
+  exists(const bex_nid_t& f, IT rbegin, IT rend)
+  {
+    std::vector<bex_vid_t> vars;
+    while (rbegin != rend) {
+      vars.push_back(bex_vid_t{ static_cast<uint32_t>(*(rbegin++)) });
+    }
+    return bex_bdd_exists(_bdd, _as_bdd(f), vars.data(), vars.size());
   }
 
   inline bex_nid_t
-  relnext(const bex_nid_t& f, const bex_nid_t& relation, const bex_nid_t& support)
+  forall(const bex_nid_t& f, int label)
   {
-    // TODO: implement relational product - complex operation
-    // For now return O (false) as requested
-    return bot();
+    bex_vid_t v = { static_cast<uint32_t>(label) };
+    return bex_bdd_forall(_bdd, _as_bdd(f), &v, 1);
   }
 
-  inline bex_nid_t
-  relprev(const bex_nid_t& f, const bex_nid_t& relation, const bex_nid_t& support)
-  {
-    // TODO: implement relational product - complex operation
-    // For now return O (false) as requested
-    return bot();
-  }
-
-  template<typename T>
-  inline bex_nid_t
-  satone(const bex_nid_t& f, T& var_cube)
-  {
-    // TODO: implement satisfying assignment extraction
-    // For now return O (false) as requested
-    return bot();
-  }
-
-  inline bex_nid_t
-  ite(const bex_nid_t& i, const bex_nid_t& t, const bex_nid_t& e)
-  {
-    return apply_ite(i, t, e);
-  }
-
-  template<typename F>
+  template <typename F>
   inline bex_nid_t
   forall(const bex_nid_t& f, F&& predicate)
   {
-    // TODO: implement universal quantification - complex operation
-    // For now return O (false) as requested
-    return bot();
+    std::vector<bex_vid_t> vars;
+    for (int i = 0; i < _varcount; ++i) {
+      if (predicate(i)) { vars.push_back(bex_vid_t{ static_cast<uint32_t>(i) }); }
+    }
+    return bex_bdd_forall(_bdd, _as_bdd(f), vars.data(), vars.size());
   }
 
-  inline auto
+  template <typename IT>
+  inline bex_nid_t
+  forall(const bex_nid_t& f, IT rbegin, IT rend)
+  {
+    std::vector<bex_vid_t> vars;
+    while (rbegin != rend) {
+      vars.push_back(bex_vid_t{ static_cast<uint32_t>(*(rbegin++)) });
+    }
+    return bex_bdd_forall(_bdd, _as_bdd(f), vars.data(), vars.size());
+  }
+
+  // Relational product
+  inline bex_nid_t
+  relnext(const bex_nid_t& states, const bex_nid_t& relation, const bex_nid_t& /*support*/)
+  {
+    if (_relnext_vars.empty() && _varcount > 0) {
+      assert(_varcount % 2 == 0);
+      const int half = _varcount / 2;
+      _relnext_vars.reserve(half);
+      _relnext_from.reserve(half);
+      _relnext_to.reserve(half);
+      for (int v = 0; v < half; ++v) {
+        const uint32_t even = static_cast<uint32_t>(2 * v);
+        const uint32_t odd  = static_cast<uint32_t>(2 * v + 1);
+        _relnext_vars.push_back(bex_vid_t{ even });
+        _relnext_from.push_back(bex_vid_t{ odd });
+        _relnext_to.push_back(ithvar(even));
+      }
+    }
+
+    bex_nid_t conj = bex_bdd_and(_bdd, _as_bdd(states), _as_bdd(relation));
+    bex_nid_t ex   = bex_bdd_exists(_bdd, conj, _relnext_vars.data(), _relnext_vars.size());
+    return bex_bdd_subst(_bdd, ex, _relnext_from.data(), _relnext_to.data(), _relnext_from.size());
+  }
+
+  inline bex_nid_t
+  relprev(const bex_nid_t& states, const bex_nid_t& relation, const bex_nid_t& /*support*/)
+  {
+    if (_relprev_vars.empty() && _varcount > 0) {
+      assert(_varcount % 2 == 0);
+      const int half = _varcount / 2;
+      _relprev_vars.reserve(half);
+      _relprev_from.reserve(half);
+      _relprev_to.reserve(half);
+      for (int v = 0; v < half; ++v) {
+        const uint32_t even = static_cast<uint32_t>(2 * v);
+        const uint32_t odd  = static_cast<uint32_t>(2 * v + 1);
+        _relprev_vars.push_back(bex_vid_t{ odd });
+        _relprev_from.push_back(bex_vid_t{ even });
+        _relprev_to.push_back(ithvar(odd));
+      }
+    }
+
+    bex_nid_t shifted = bex_bdd_subst(_bdd, _as_bdd(states), _relprev_from.data(), _relprev_to.data(), _relprev_from.size());
+    bex_nid_t conj    = bex_bdd_and(_bdd, shifted, _as_bdd(relation));
+    return bex_bdd_exists(_bdd, conj, _relprev_vars.data(), _relprev_vars.size());
+  }
+
+  // Satisfying assignment extraction
+  inline std::vector<std::pair<int, char>>
   pickcube(const bex_nid_t& f)
   {
-    // TODO: implement cube extraction
-    // For now return empty vector of pairs as requested
-    return std::vector<std::pair<int, bool>>{};
+    bex_nid_t cur = _as_bdd(f);
+    std::vector<std::pair<int, char>> res;
+    if (cur.nid == bex_bot().nid) return res;
+
+    bex_vid_t v;
+    bex_nid_t hi, lo;
+    while (bex_bdd_get_vhl(_bdd, cur, &v, &hi, &lo)) {
+      if (lo.nid != bex_bot().nid) {
+        res.emplace_back(static_cast<int>(v.vid), '0');
+        cur = lo;
+      } else {
+        res.emplace_back(static_cast<int>(v.vid), '1');
+        cur = hi;
+      }
+    }
+    std::reverse(res.begin(), res.end());
+    return res;
+  }
+
+  inline bex_nid_t
+  satone(const bex_nid_t& f)
+  {
+    bex_nid_t cur = _as_bdd(f);
+    if (cur.nid == bex_bot().nid) return bot();
+    if (cur.nid == bex_top().nid) return top();
+
+    auto cube_lits = pickcube(cur);
+    bex_nid_t res = top();
+    for (const auto& [var, val] : cube_lits) {
+      bex_nid_t lit = (val == '1') ? ithvar(static_cast<uint32_t>(var))
+                                   : nithvar(static_cast<uint32_t>(var));
+      res = bex_bdd_and(_bdd, res, lit);
+    }
+    return res;
+  }
+
+  inline bex_nid_t
+  satone(const bex_nid_t& f, const bex_nid_t& var_cube)
+  {
+    bex_nid_t cur = _as_bdd(f);
+    if (cur.nid == bex_bot().nid) return bot();
+
+    auto cube_lits = pickcube(cur);
+    std::unordered_set<uint32_t> assigned;
+    bex_nid_t res = top();
+    for (const auto& [var, val] : cube_lits) {
+      uint32_t uvar = static_cast<uint32_t>(var);
+      assigned.insert(uvar);
+      bex_nid_t lit = (val == '1') ? ithvar(uvar) : nithvar(uvar);
+      res = bex_bdd_and(_bdd, res, lit);
+    }
+
+    // Complete minterm over any unconstrained variables present in var_cube.
+    bex_nid_t c = _as_bdd(var_cube);
+    bex_vid_t v;
+    bex_nid_t hi, lo;
+    while (bex_bdd_get_vhl(_bdd, c, &v, &hi, &lo)) {
+      if (assigned.find(v.vid) == assigned.end()) {
+        res = bex_bdd_and(_bdd, res, nithvar(v.vid));
+      }
+      c = (hi.nid != bex_bot().nid) ? hi : lo;
+    }
+    return res;
   }
 };
 
