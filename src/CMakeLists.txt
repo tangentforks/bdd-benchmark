@@ -188,4 +188,12 @@ if (BEX)
       bex_game-of-life_bdd bex_hamiltonian_bdd bex_queens_bdd bex_tic-tac-toe_bdd
       bex_mcnet_bdd bex_picotrav_bdd bex_qbf_bdd bex_apply_bdd bex_relprod_bdd bex_cnf_bdd
   )
+
+  # Test of the adapter in each execution mode (build "bex_adapter_test", then run ctest)
+  add_executable(bex_adapter_test EXCLUDE_FROM_ALL bex/adapter_test.cpp)
+  target_link_libraries(bex_adapter_test PRIVATE bex)
+  foreach (MODE bdd sub swap)
+    add_test(NAME bex_adapter_${MODE} COMMAND bex_adapter_test)
+    set_tests_properties(bex_adapter_${MODE} PROPERTIES ENVIRONMENT "BEX_MODE=${MODE}")
+  endforeach ()
 endif (BEX)

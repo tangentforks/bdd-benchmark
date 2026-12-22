@@ -18,6 +18,14 @@
 //   "bdd"  - call bex_bdd_* directly (bottom-up construction). DEFAULT.
 //   "sub"  - build an AST via bex_ast_*, then bex_subsolve to BDD.
 //   "swap" - build an AST via bex_ast_*, then bex_swapsolve to BDD.
+//
+// In the "sub" and "swap" modes a handle is either an AST node or a native BDD
+// node. Quantification, relational products and satisfying assignments have no
+// AST form, so their results are always native BDDs. The two kinds of nodes live
+// in different storage and must never be mixed: bex_is_ast tells them apart.
+//  - A Boolean operation stays in the AST only if no operand is a native BDD.
+//    Otherwise it converts its operands and runs on the BDD.
+//  - Everything else goes through _as_bdd, which keeps native BDDs as they are.
 enum class bex_mode { BDD, SUB, SWAP };
 inline bex_mode get_bex_mode() {
   const char* m = std::getenv("BEX_MODE");
@@ -54,7 +62,9 @@ private:
   bex_swap_t* _swap;
   bex_nid_t _latest_build;
   bex_mode _mode;
-  mutable std::unordered_map<uint64_t, bex_nid_t> _ast_to_bdd_cache;
+  // Solved AST nodes, by the nid without its inversion.
+  std::unordered_map<uint64_t, bex_nid_t> _ast_to_bdd_cache;
+  std::unordered_map<uint64_t, bex_nid_t> _ast_to_count_cache;
 
   std::vector<bex_vid_t> _relnext_vars;
   std::vector<bex_vid_t> _relnext_from;
@@ -144,22 +154,22 @@ public:
   inline bex_nid_t
   apply_and(const bex_nid_t& f, const bex_nid_t& g)
   {
-    return (_mode == bex_mode::BDD) ? bex_bdd_and(_bdd, f, g)
-                                    : bex_ast_and(_ast, f, g);
+    return _use_ast(f, g) ? bex_ast_and(_ast, f, g)
+                          : bex_bdd_and(_bdd, _as_bdd(f), _as_bdd(g));
   }
 
   inline bex_nid_t
   apply_or(const bex_nid_t& f, const bex_nid_t& g)
   {
-    return (_mode == bex_mode::BDD) ? bex_bdd_or(_bdd, f, g)
-                                    : bex_ast_or(_ast, f, g);
+    return _use_ast(f, g) ? bex_ast_or(_ast, f, g)
+                          : bex_bdd_or(_bdd, _as_bdd(f), _as_bdd(g));
   }
 
   inline bex_nid_t
   apply_xor(const bex_nid_t& f, const bex_nid_t& g)
   {
-    return (_mode == bex_mode::BDD) ? bex_bdd_xor(_bdd, f, g)
-                                    : bex_ast_xor(_ast, f, g);
+    return _use_ast(f, g) ? bex_ast_xor(_ast, f, g)
+                          : bex_bdd_xor(_bdd, _as_bdd(f), _as_bdd(g));
   }
 
   inline bex_nid_t
@@ -189,32 +199,76 @@ public:
     return apply_not(apply_xor(f, g));
   }
 
-  // In AST modes, convert the AST nid to a BDD nid using the configured
-  // solver (subsolve or swapsolve). SWAP mode produces a nid in the swap
-  // solver's own storage, so we copy the result into _bdd afterward.
-  // Results are cached so repeated nodecount/satcount calls don't re-solve.
-  inline bex_nid_t _as_bdd(const bex_nid_t& f) {
-    if (_mode == bex_mode::BDD) return f;
-    if (bex_is_lit(f)) return f;
-    auto it = _ast_to_bdd_cache.find(f.nid);
-    if (it != _ast_to_bdd_cache.end()) return it->second;
-    bex_nid_t bdd_nid;
-    if (_mode == bex_mode::SWAP) {
-      bex_nid_t swap_nid = bex_swapsolve(_ast, _swap, f);
-      bdd_nid = bex_swap_copy_to_bdd(_swap, _bdd, swap_nid);
-    } else {
-      bdd_nid = bex_subsolve(_ast, _bdd, f);
-    }
-    _ast_to_bdd_cache[f.nid] = bdd_nid;
-    return bdd_nid;
+  // Whether 'f' and 'g' are the same function. Equal handles are the same function
+  // but the converse does not hold: AST nodes are not canonical and Bex may store a
+  // small function both as a BDD node and as a truth table inside of the handle.
+  // Constants are canonical in the BDD, so the XOR is 'bot' only for equal functions.
+  inline bool
+  equal(const bex_nid_t& f, const bex_nid_t& g)
+  {
+    if (f.nid == g.nid) { return true; }
+    const bex_nid_t f_bdd = _as_bdd(f);
+    const bex_nid_t g_bdd = _as_bdd(g);
+    if (bex_is_lit(f_bdd) && bex_is_lit(g_bdd)) { return f_bdd.nid == g_bdd.nid; }
+    if (bex_is_const(f_bdd) || bex_is_const(g_bdd)) { return false; }
+    return bex_bdd_xor(_bdd, f_bdd, g_bdd).nid == bex_bot().nid;
   }
 
+private:
+  // Whether a Boolean operation on these operands is to be built in the AST.
+  template <typename... Nids>
+  inline bool
+  _use_ast(const Nids&... fs) const
+  {
+    return _mode != bex_mode::BDD && ((bex_is_ast(fs) || bex_is_lit(fs)) && ...);
+  }
+
+  // Solve an AST node with 'solver', unless the result is in 'cache'. The solvers
+  // ignore the inversion of the root, so solve it without and invert the result.
+  template <typename Solver>
+  inline bex_nid_t
+  _solve(const bex_nid_t& f, std::unordered_map<uint64_t, bex_nid_t>& cache, const Solver& solver)
+  {
+    // The inversion is the most significant bit of the nid.
+    const bex_nid_t neg = bex_not(f);
+    const bool inverted = neg.nid < f.nid;
+    const bex_nid_t raw = inverted ? neg : f;
+
+    auto it = cache.find(raw.nid);
+    if (it == cache.end()) { it = cache.emplace(raw.nid, solver(raw)).first; }
+    return inverted ? bex_not(it->second) : it->second;
+  }
+
+  // The native BDD of a handle. AST nodes are converted (once) with the subsolver,
+  // also in SWAP mode: bex_swap_copy_to_bdd renames the variables by their level in
+  // the swap solver, so its result cannot be combined with any other BDD.
+  inline bex_nid_t
+  _as_bdd(const bex_nid_t& f)
+  {
+    if (!bex_is_ast(f)) { return f; }
+    return _solve(f, _ast_to_bdd_cache, [this](const bex_nid_t& n) {
+      return bex_subsolve(_ast, _bdd, n);
+    });
+  }
+
+  // A BDD with the size and the number of solutions of 'f', but possibly with other
+  // variables. This is where SWAP mode uses the swap solver.
+  inline bex_nid_t
+  _as_countable_bdd(const bex_nid_t& f)
+  {
+    if (_mode != bex_mode::SWAP || !bex_is_ast(f)) { return _as_bdd(f); }
+    return _solve(f, _ast_to_count_cache, [this](const bex_nid_t& n) {
+      return bex_swap_copy_to_bdd(_swap, _bdd, bex_swapsolve(_ast, _swap, n));
+    });
+  }
+
+public:
   inline uint64_t
   nodecount(const bex_nid_t& f)
   {
     if (f.nid == bex_top().nid) return 1;
     if (f.nid == bex_bot().nid) return 1;
-    return bex_bdd_node_count(_bdd, _as_bdd(f));
+    return bex_bdd_node_count(_bdd, _as_countable_bdd(f));
   }
 
   inline uint64_t
@@ -226,7 +280,7 @@ public:
   inline uint64_t
   satcount(const bex_nid_t& f, const size_t vc)
   {
-    return bex_bdd_solution_count_for_vars(_bdd, _as_bdd(f), vc);
+    return bex_bdd_solution_count_for_vars(_bdd, _as_countable_bdd(f), vc);
   }
 
   inline size_t
@@ -262,9 +316,7 @@ public:
   build_node(const bool value)
   {
     const bex_nid_t res = value ? top() : bot();
-    if (_latest_build.nid == 0 || _latest_build.nid == top().nid || _latest_build.nid == bot().nid) {
-      _latest_build = res;
-    }
+    if (_latest_build.nid == bot().nid) { _latest_build = res; }
     return res;
   }
 
@@ -273,22 +325,22 @@ public:
              const bex_nid_t& low,
              const bex_nid_t& high)
   {
-    return _latest_build = (_mode == bex_mode::BDD)
-      ? bex_bdd_ite(_bdd, ithvar(label), high, low)
-      : bex_ast_ite(_ast, ithvar(label), high, low);
+    return _latest_build = apply_ite(ithvar(label), high, low);
   }
 
   inline bex_nid_t
   build()
   {
-    return _latest_build;
+    const bex_nid_t res = _latest_build;
+    _latest_build       = bot(); // <-- Reset, such that the next build may be a constant
+    return res;
   }
 
   inline bex_nid_t
   apply_ite(const bex_nid_t& i, const bex_nid_t& t, const bex_nid_t& e)
   {
-    return (_mode == bex_mode::BDD) ? bex_bdd_ite(_bdd, i, t, e)
-                                    : bex_ast_ite(_ast, i, t, e);
+    return _use_ast(i, t, e) ? bex_ast_ite(_ast, i, t, e)
+                             : bex_bdd_ite(_bdd, _as_bdd(i), _as_bdd(t), _as_bdd(e));
   }
 
   inline bex_nid_t
@@ -513,11 +565,11 @@ inline bex_nid_t& operator|=(bex_nid_t& lhs, const bex_nid_t& rhs) {
 }
 
 inline bool operator==(const bex_nid_t& lhs, const bex_nid_t& rhs) {
-  return lhs.nid == rhs.nid;
+  return g_bex_adapter ? g_bex_adapter->equal(lhs, rhs) : lhs.nid == rhs.nid;
 }
 
 inline bool operator!=(const bex_nid_t& lhs, const bex_nid_t& rhs) {
-  return lhs.nid != rhs.nid;
+  return !(lhs == rhs);
 }
 
 inline bex_nid_t operator-(const bex_nid_t& lhs, const bex_nid_t& rhs) {
